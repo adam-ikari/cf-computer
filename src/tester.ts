@@ -12,11 +12,12 @@ import type { CheckContext, Suite } from "./suites/types.js";
 import { fail, finalize, type Report } from "./report.js";
 import { coreFsSuite } from "./suites/core-fs.js";
 import { execSuite } from "./suites/exec.js";
+import { toolsSuite } from "./suites/tools.js";
 
 export { WorkspaceProxy, WorkspaceServiceProxy } from "@cloudflare/computer";
 
 // 套件注册表：后续任务逐个 push。
-export const suites: Suite[] = [coreFsSuite, execSuite];
+export const suites: Suite[] = [coreFsSuite, execSuite, toolsSuite];
 
 function workspaceRef(ctx: DurableObjectState) {
   return { binding: "Tester", id: ctx.id.toString() };
