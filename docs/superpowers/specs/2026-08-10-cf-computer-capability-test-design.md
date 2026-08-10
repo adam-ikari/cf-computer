@@ -68,7 +68,7 @@ GET /                          → 使用说明（纯文本）
 ```json
 {
   "ts": "2026-08-10T09:00:00.000Z",
-  "runner": "local" ,
+  "runner": "local",
   "results": [
     { "suite": "core-fs", "name": "write+read", "status": "pass", "detail": "writeFile+readFile roundtrip ok, 12 bytes" },
     { "suite": "exec",    "name": "jq",         "status": "fail", "detail": "jq: command not found" },
