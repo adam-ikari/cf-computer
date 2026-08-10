@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-computer-capability-test",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": { "ENABLE_CONTAINER": "0" },
+  "durable_objects": {
+    "bindings": [{ "name": "Tester", "class_name": "Tester" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Tester"] }]
+}
