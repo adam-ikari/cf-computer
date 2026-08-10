@@ -6,15 +6,40 @@ import {
   getWorkspace,
   withWorkspace,
 } from "@cloudflare/computer";
+import { WorkerShellBackend } from "@cloudflare/computer/backends/worker-shell";
 import { createGitClient } from "@cloudflare/computer/git";
 import type { CheckContext, Suite } from "./suites/types.js";
 import { fail, finalize, type Report } from "./report.js";
 import { coreFsSuite } from "./suites/core-fs.js";
+import { execSuite } from "./suites/exec.js";
 
 export { WorkspaceProxy, WorkspaceServiceProxy } from "@cloudflare/computer";
 
 // 套件注册表：后续任务逐个 push。
-export const suites: Suite[] = [coreFsSuite];
+export const suites: Suite[] = [coreFsSuite, execSuite];
+
+function workspaceRef(ctx: DurableObjectState) {
+  return { binding: "Tester", id: ctx.id.toString() };
+}
+
+function buildBackends(self: TesterBase): WorkspaceBackend[] {
+  // `ctx`/`env` are `protected` on DurableObject, so reach them via the same
+  // cast pattern used by the withWorkspace options callback below.
+  const { ctx, env } = self as unknown as { ctx: DurableObjectState; env: Env };
+  const backends: WorkspaceBackend[] = [];
+  if (env.LOADER) {
+    backends.push(
+      new WorkerShellBackend({
+        id: "shell",
+        loader: env.LOADER,
+        workspace: workspaceRef(ctx),
+        ctx,
+      }),
+    );
+  }
+  // Task 9 会在此追加 container 后端（ENABLE_CONTAINER=1 时）
+  return backends;
+}
 
 function cleanScratch(ws: WorkspaceClient): Promise<void> {
   return ws.fs.rm("/t", { recursive: true, force: true }).catch(() => {});
@@ -56,7 +81,7 @@ export class Tester extends withWorkspace(TesterBase, (self) => {
   const { ctx } = self as unknown as { ctx: DurableObjectState };
   return {
     storage: ctx.storage as DurableObjectStorageLike,
-    backends: [] as WorkspaceBackend[],
+    backends: buildBackends(self),
     useThink: true,
     git: createGitClient(),
   };
