@@ -1,4 +1,4 @@
-import { Tester } from "./tester.js";
+import { suites, Tester } from "./tester.js";
 
 export { Tester };
 
@@ -27,7 +27,15 @@ export default {
 
     if (url.pathname === "/test") {
       const suiteParam = url.searchParams.get("suite") ?? "all";
-      const names = suiteParam === "all" ? [] : suiteParam.split(",").map((s) => s.trim());
+      const names = suiteParam === "all" ? [] : suiteParam.split(",").map((s) => s.trim()).filter(Boolean);
+      const known = suites.map((s) => s.name);
+      const unknown = names.filter((n) => !known.includes(n));
+      if (unknown.length > 0) {
+        return Response.json(
+          { error: `unknown suite${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}`, suites: known },
+          { status: 400 },
+        );
+      }
       const report = await stub.runSuite(names, { runner: isLocalHost(request.url) ? "local" : "cloud" });
       return Response.json(report);
     }
