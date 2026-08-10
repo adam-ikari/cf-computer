@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 搭建一个 Cloudflare Worker 能力验证工作台，通过 `/test` 接口对 `@cloudflare/computer` 库的 fs / exec / git / tools / runtime / think / container 能力，以及 Kitesurf 无头浏览器能力，做可重复的自动化检查，输出 pass/fail/skip JSON 报告，并完成本地 + 云端两次全量测试。
+**Goal:** 搭建一个 Cloudflare Worker 能力验证工作台，通过 `/test` 接口对 `@cloudflare/computer` 库的 fs / exec / git / tools / runtime / think / container 能力、Kitesurf 无头浏览器能力，以及 MCP 工具暴露能力，做可重复的自动化检查，输出 pass/fail/skip JSON 报告，并完成本地 + 云端两次全量测试。
 
 **Architecture:** 一个 Durable Object `Tester` 持有 `@cloudflare/computer` 的 Workspace（SQLite VFS + 可插拔执行后端）。Worker 入口把 `/test` 路由到 DO 的 `runSuite()` RPC 方法，每个检查项是独立函数（try/catch 隔离），结果汇总为报告。检查套件按能力分组放在 `src/suites/`。
 
@@ -1549,9 +1549,131 @@ git commit -m "docs: findings and cloud capability matrix"
 
 ---
 
+### Task 13: mcp 支持（MCP server 暴露 workspace 工具）
+
+**Files:**
+- Modify: `package.json`（新增 `@modelcontextprotocol/sdk` 依赖）
+- Create: `src/suites/mcp.ts`
+- Modify: `src/tester.ts`（注册套件）
+
+**Interfaces:**
+- Consumes: `CheckContext.workspace`（`WorkspaceClient`）、`createAITools` from `@cloudflare/computer/tools`（Task 5 已验证）、`workspace.fs`。
+- Produces: `mcpSuite: Suite`，名 `"mcp"`，检查项 `initialize handshake` / `tools/list` / `tools/call round-trip`。
+
+**MCP 集成背景**：MCP（Model Context Protocol）是 agent 消费工具的标准协议。本任务验证"云端 claw 能把 workspace 工具暴露为 MCP 工具、且标准 MCP 客户端能驱动它们"——这是与外部 agent（Claude Desktop / Claude Code / 任意 MCP 客户端）对接的接口。用官方 `@modelcontextprotocol/sdk` 的 **in-memory transport**（`InMemoryTransport.createLinkedPair()`）在进程内完成 server↔client 全链路验证：完全本地、无需 auth、无需 HTTP 端口。真实 `/mcp` streamable-HTTP 端点属阶段 2（记录在 FINDINGS）。
+
+> **SDK 适配约束**：以 `npm install @modelcontextprotocol/sdk` 实际安装的版本为准。下面代码按 SDK 1.x 常见模式书写；若导出名/签名有差异，按实际包适配并记录为 finding（同 Task 4/5 的 preview 适配约束）。`createAITools` 产出的 tool 是 AI SDK v7 工具 `{ description, inputSchema(zod), execute }`（Task 5 已实证）。
+
+- [ ] **Step 1: 安装 SDK**
+
+```bash
+npm install @modelcontextprotocol/sdk
+```
+
+- [ ] **Step 2: 创建 `src/suites/mcp.ts`**
+
+```ts
+import type { Suite } from "./types.js";
+import type { WorkspaceClient } from "@cloudflare/computer";
+import { fail, pass } from "../report.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { createAITools } from "@cloudflare/computer/tools";
+
+// MCP: agent 消费工具的标准协议。用官方 SDK 的 in-memory transport 验证
+// server(暴露 workspace 的 AI 工具) ↔ client(initialize/tools/list/tools/call) 全链路。
+// 本地、无需 auth、无 HTTP 端口。
+
+async function buildServer(workspace: WorkspaceClient) {
+  const server = new McpServer({ name: "cf-computer-capability-test", version: "0.0.0" });
+  const tools = createAITools({ workspace });
+  for (const [name, tool] of Object.entries(tools)) {
+    // AI SDK v7 tool: { description, inputSchema(zod), execute }; inputSchema 直接作 MCP 参数 schema
+    const t = tool as { description?: string; inputSchema?: unknown; execute?: (args: unknown) => Promise<unknown> };
+    server.tool(name, t.description ?? "", t.inputSchema, async (args: unknown) => {
+      const res = (await t.execute?.(args)) as { content?: unknown } | undefined;
+      const text = res && typeof res.content === "string" ? res.content : JSON.stringify(res ?? args);
+      return { content: [{ type: "text", text }] };
+    });
+  }
+  return server;
+}
+
+async function connectPair(workspace: WorkspaceClient) {
+  const server = await buildServer(workspace);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: "test-client", version: "0.0.0" });
+  await client.connect(clientTransport);
+  return { client, server };
+}
+
+export const mcpSuite: Suite = {
+  name: "mcp",
+  checks: [
+    {
+      name: "initialize handshake",
+      run: async ({ workspace }) => {
+        const { client, server } = await connectPair(workspace);
+        const init = await client.getServerVersion();
+        await client.close();
+        return init.name === "cf-computer-capability-test"
+          ? pass("mcp", "initialize handshake", `server ${init.name} v${init.version}`)
+          : fail("mcp", "initialize handshake", `unexpected: ${JSON.stringify(init)}`);
+      },
+    },
+    {
+      name: "tools/list",
+      run: async ({ workspace }) => {
+        const { client } = await connectPair(workspace);
+        const listed = await client.listTools();
+        await client.close();
+        const names = listed.tools.map((t) => t.name).sort();
+        const missing = ["edit", "exec", "ls", "read", "write"].filter((k) => !names.includes(k));
+        return missing.length === 0
+          ? pass("mcp", "tools/list", `tools: ${names.join(",")}`)
+          : fail("mcp", "tools/list", `missing: ${missing.join(",")}; got: ${names.join(",")}`);
+      },
+    },
+    {
+      name: "tools/call round-trip",
+      run: async ({ workspace }) => {
+        await workspace.fs.writeFile("/t/mcp.txt", "hello mcp\n", {});
+        const { client } = await connectPair(workspace);
+        const res = await client.callTool({ name: "read", arguments: { path: "/t/mcp.txt" } });
+        await client.close();
+        const text = JSON.stringify(res);
+        return text.includes("hello mcp")
+          ? pass("mcp", "tools/call round-trip", "MCP client read file written to workspace")
+          : fail("mcp", "tools/call round-trip", `unexpected result: ${text.slice(0, 200)}`);
+      },
+    },
+  ],
+};
+```
+
+- [ ] **Step 3: 注册套件**
+
+`src/tester.ts` 的 suites 数组追加 `mcpSuite`（import from `./suites/mcp.js`）。
+
+- [ ] **Step 4: 类型检查 + 运行**
+
+Run: `npm run typecheck && ./script/test.sh mcp`
+Expected: 3 项均 `pass`（纯本地，无需 auth / 网络）。若 SDK 导出或 `server.tool`/`callTool` 签名与上面不符，按实际包适配并记录 finding（尤其 `execute` 桥接与 `arguments` 形状）。
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add -A
+git commit -m "feat: mcp suite (MCP server exposes workspace tools)"
+```
+
+---
+
 ## Self-Review 记录
 
-- **Spec 覆盖**：core-fs(Task3)、exec(Task4)、git(Task6)、tools(Task5)、runtime(Task7)、think(Task8)、container(Task9)、kitesurf(Task10)、HTTP 接口与报告格式(Task2)、错误处理(每检查项 try/catch + skip)、本地→云端流程(Task11/12)、script/test.sh 一条命令出报告(Task2/11) —— 全部覆盖。
+- **Spec 覆盖**：core-fs(Task3)、exec(Task4)、git(Task6)、tools(Task5)、runtime(Task7)、think(Task8)、container(Task9)、kitesurf(Task10)、mcp(Task13)、HTTP 接口与报告格式(Task2)、错误处理(每检查项 try/catch + skip)、本地→云端流程(Task11/12)、script/test.sh 一条命令出报告(Task2/11) —— 全部覆盖。
 - **占位符检查**：无 TBD/TODO；所有代码块为可直接使用的实现。
 - **类型一致性**：`runSuite(names, {runner})` 在 tester.ts 与 index.ts 一致；`CheckResult.status` 三态在 report.ts 定义、各处一致；`handle.result()` 返回 `{exitCode, stdout, stderr}` 与 exec-wire 的 `WorkspaceRuntimeResult` 一致（`exitCode` 而非 `code`）；`workspace.git` 的 `status()/log()/diff()` 与 GitClient 接口一致（Task6 代码已核对 GitClient 实际签名）。
 - **已知风险**：worker-shell 本地 LOADER 可用性（Task4 验证）、container 镜像构建（Task9/11）、`container: () => self` 类型以实际包导出为准。
