@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 搭建一个 Cloudflare Worker 能力验证工作台，通过 `/test` 接口对 `@cloudflare/computer` 库的 fs / exec / git / tools / runtime / think / container 能力做可重复的自动化检查，输出 pass/fail/skip JSON 报告，并完成本地 + 云端两次全量测试。
+**Goal:** 搭建一个 Cloudflare Worker 能力验证工作台，通过 `/test` 接口对 `@cloudflare/computer` 库的 fs / exec / git / tools / runtime / think / container 能力，以及 Kitesurf 无头浏览器能力，做可重复的自动化检查，输出 pass/fail/skip JSON 报告，并完成本地 + 云端两次全量测试。
 
 **Architecture:** 一个 Durable Object `Tester` 持有 `@cloudflare/computer` 的 Workspace（SQLite VFS + 可插拔执行后端）。Worker 入口把 `/test` 路由到 DO 的 `runSuite()` RPC 方法，每个检查项是独立函数（try/catch 隔离），结果汇总为报告。检查套件按能力分组放在 `src/suites/`。
 
@@ -1251,7 +1251,176 @@ git commit -m "feat: container suite (env-gated)"
 
 ---
 
-### Task 10: test.sh 报告归档 + README + 本地全量测试
+### Task 10: kitesurf 套件（无头浏览器，env 门控）
+
+**Files:**
+- Create: `src/suites/kitesurf.ts`
+- Modify: `src/tester.ts`（注册套件）
+- Modify: `src/env.d.ts`（新增 `BROWSER_RUN_ACCOUNT_ID?`、`BROWSER_RUN_API_TOKEN?`）
+- Modify: `wrangler.jsonc`（vars 占位）
+- Modify: `.gitignore`（追加 `.dev.vars`）
+
+**Interfaces:**
+- Consumes: `CheckContext.env`（`Env`）；Cloudflare Kitesurf（Beta，2026-08-06 发布；**无 npm 包 / 无 binding / 无 DO**）。
+- Produces: `kitesurfSuite: Suite`，名 `"kitesurf"`，检查项 `content html` / `markdown` / `json` / `screenshot`。token/account 未配置时全部 `skip`（依赖缺失，不崩溃）。
+
+**Kitesurf 集成背景（来自 kitesurf-research.md，已验证）**：Kitesurf 是 Cloudflare 面向 agent 的无头浏览器（Rust→Wasm，非 Chromium），Beta 且免费。官方明确 "no npm package, no Wrangler configuration, no bindings, and no Durable Objects" —— 通过 Browser Run Quick Actions REST 端点 + `?browser=kitesurf` 查询参数调用，`Authorization: Bearer <API_TOKEN>`（token 需 "Browser Rendering - Edit" 权限）。本套件用纯 `fetch()` 包装 Quick Actions，作为 agent 的"手和眼睛"。本地 `wrangler dev` 亦可出网调用（无需 Dynamic Worker / LOADER），故有 token 时本地即可跑真检查；无 token 时全部 `skip`。
+
+- [ ] **Step 1: 创建 `src/suites/kitesurf.ts`**
+
+```ts
+import type { Suite } from "./types.js";
+import { fail, pass, skip } from "../report.js";
+
+// Kitesurf: Cloudflare 面向 agent 的无头浏览器（Beta）。
+// 无 npm 包 / 无 binding / 无 DO —— 通过 Browser Run Quick Actions REST + ?browser=kitesurf 调用。
+// 需要环境变量：BROWSER_RUN_ACCOUNT_ID（账号 ID）、BROWSER_RUN_API_TOKEN（"Browser Rendering - Edit" 权限的 API token）。
+// 目标页用 https://example.com（稳定、无 bot 挑战）。
+
+function gate(env: Env, name: string) {
+  if (!env.BROWSER_RUN_ACCOUNT_ID || !env.BROWSER_RUN_API_TOKEN) {
+    return skip("kitesurf", name, "BROWSER_RUN_ACCOUNT_ID / BROWSER_RUN_API_TOKEN 未配置（kitesurf 为远程服务，需 token）");
+  }
+  return null;
+}
+
+async function quickAction(env: Env, action: string, body: Record<string, unknown>): Promise<Response> {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${env.BROWSER_RUN_ACCOUNT_ID}/browser-run/${action}?browser=kitesurf`;
+  return fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.BROWSER_RUN_API_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ url: "https://example.com", ...body }),
+  });
+}
+
+export const kitesurfSuite: Suite = {
+  name: "kitesurf",
+  checks: [
+    {
+      name: "content html",
+      run: async ({ env }) => {
+        const g = gate(env, "content html");
+        if (g) return g;
+        try {
+          const res = await quickAction(env, "content", {});
+          if (!res.ok) return fail("kitesurf", "content html", `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}`);
+          const html = await res.text();
+          return html.includes("<html") && html.includes("Example Domain")
+            ? pass("kitesurf", "content html", `HTML fetched (${html.length} bytes), contains <html> + title`)
+            : fail("kitesurf", "content html", `unexpected body: ${html.slice(0, 160)}`);
+        } catch (e) {
+          return fail("kitesurf", "content html", String(e));
+        }
+      },
+    },
+    {
+      name: "markdown",
+      run: async ({ env }) => {
+        const g = gate(env, "markdown");
+        if (g) return g;
+        try {
+          const res = await quickAction(env, "markdown", {});
+          if (!res.ok) return fail("kitesurf", "markdown", `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}`);
+          const md = await res.text();
+          return md.includes("Example Domain")
+            ? pass("kitesurf", "markdown", `markdown extracted (${md.length} bytes)`)
+            : fail("kitesurf", "markdown", `unexpected body: ${md.slice(0, 160)}`);
+        } catch (e) {
+          return fail("kitesurf", "markdown", String(e));
+        }
+      },
+    },
+    {
+      name: "json",
+      run: async ({ env }) => {
+        const g = gate(env, "json");
+        if (g) return g;
+        try {
+          // /json 为 LLM 结构化抽取；body 契约未经 token 实跑验证，首次真跑如报错需记录为 finding
+          const res = await quickAction(env, "json", { prompt: "Extract the page title and description as JSON." });
+          if (!res.ok) return fail("kitesurf", "json", `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}`);
+          const parsed = (await res.json()) as Record<string, unknown>;
+          const keys = Object.keys(parsed);
+          return keys.length >= 1
+            ? pass("kitesurf", "json", `structured JSON with keys: ${keys.join(",")}`)
+            : fail("kitesurf", "json", `empty JSON object`);
+        } catch (e) {
+          return fail("kitesurf", "json", String(e));
+        }
+      },
+    },
+    {
+      name: "screenshot",
+      run: async ({ env }) => {
+        const g = gate(env, "screenshot");
+        if (g) return g;
+        try {
+          const res = await quickAction(env, "screenshot", { screenshotOptions: { type: "png" } });
+          if (!res.ok) return fail("kitesurf", "screenshot", `HTTP ${res.status}: ${(await res.text()).slice(0, 160)}`);
+          const buf = new Uint8Array(await res.arrayBuffer());
+          const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+          return isPng && buf.length > 1024
+            ? pass("kitesurf", "screenshot", `PNG ${buf.length} bytes`)
+            : fail("kitesurf", "screenshot", `not a PNG (magic=${[...buf.slice(0, 4)]}, ${buf.length} bytes)`);
+        } catch (e) {
+          return fail("kitesurf", "screenshot", String(e));
+        }
+      },
+    },
+  ],
+};
+```
+
+- [ ] **Step 2: 注册套件**
+
+`src/tester.ts` 的 suites 数组改为：
+
+```ts
+export const suites: Suite[] = [coreFsSuite, execSuite, toolsSuite, kitesurfSuite];
+```
+
+（import 加 `kitesurfSuite` from `./suites/kitesurf.js`，注意 `.js` 后缀。）
+
+- [ ] **Step 3: Env 类型 + wrangler vars + .gitignore**
+
+`src/env.d.ts` 的 `Env` 增加（可选，未配置时跳过）：
+
+```ts
+BROWSER_RUN_ACCOUNT_ID?: string;
+BROWSER_RUN_API_TOKEN?: string;
+```
+
+`wrangler.jsonc` 的 `vars` 增加占位（云端可 `wrangler secret put BROWSER_RUN_API_TOKEN` 覆盖；本地用 `.dev.vars` 覆盖，两者同名时优先级高于 var）：
+
+```jsonc
+"BROWSER_RUN_ACCOUNT_ID": "",
+"BROWSER_RUN_API_TOKEN": ""
+```
+
+`.gitignore` 追加一行：`.dev.vars`
+
+- [ ] **Step 4: 类型检查 + 本地运行（无 token → 全 skip）**
+
+Run: `npm run typecheck && ./script/test.sh kitesurf`
+Expected: `summary: pass=0 fail=0 skip=4`（detail 说明未配置 token）；无 dev server 残留。
+
+- [ ] **Step 5: 可选本地真跑（有 token）**
+
+若用户有 Browser Run token：建 `.dev.vars`（git 已忽略）写入两个变量后重跑，预期 4 项 pass；若有失败，如实记录为 finding（尤其 `/json` 的 body 契约）。
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add -A
+git commit -m "feat: kitesurf suite (browser quick actions)"
+```
+
+---
+
+### Task 11: test.sh 报告归档 + README + 本地全量测试
 
 **Files:**
 - Modify: `script/test.sh`（支持把报告存到 `reports/`）
@@ -1259,7 +1428,7 @@ git commit -m "feat: container suite (env-gated)"
 - Create: `.gitignore`（追加 `reports/*-local.json`? 不——报告要入库）
 
 **Interfaces:**
-- Consumes: 全部 7 个套件。
+- Consumes: 全部 8 个套件。
 - Produces: `reports/report-all-local.json`（本地全量报告）；`README.md` 使用说明。
 
 - [ ] **Step 1: 扩展 `script/test.sh`**
@@ -1303,6 +1472,7 @@ node -e '
 | runtime | 后端路由 | ✅ | ✅ |
 | think | GLM 模型 ping + agent 面 | fail(未认证)/pass(登录) | ✅ |
 | container | node/python/npm | skip | ✅(需开启 Containers) |
+| kitesurf | 无头浏览器 Quick Actions: content/markdown/json/screenshot | skip(未配 token)/pass | ✅(需 Browser Run token) |
 
 ## 报告
 
@@ -1323,7 +1493,7 @@ git commit -m "docs+script: test.sh report archiving, README, local full run"
 
 ---
 
-### Task 11: 云端部署 + 全量报告 + FINDINGS
+### Task 12: 云端部署 + 全量报告 + FINDINGS
 
 **Files:**
 - Create: `FINDINGS.md`（能力矩阵 + 发现清单）
@@ -1381,7 +1551,7 @@ git commit -m "docs: findings and cloud capability matrix"
 
 ## Self-Review 记录
 
-- **Spec 覆盖**：core-fs(Task3)、exec(Task4)、git(Task6)、tools(Task5)、runtime(Task7)、think(Task8)、container(Task9)、HTTP 接口与报告格式(Task2)、错误处理(每检查项 try/catch + skip)、本地→云端流程(Task10/11)、script/test.sh 一条命令出报告(Task2/10) —— 全部覆盖。
+- **Spec 覆盖**：core-fs(Task3)、exec(Task4)、git(Task6)、tools(Task5)、runtime(Task7)、think(Task8)、container(Task9)、kitesurf(Task10)、HTTP 接口与报告格式(Task2)、错误处理(每检查项 try/catch + skip)、本地→云端流程(Task11/12)、script/test.sh 一条命令出报告(Task2/11) —— 全部覆盖。
 - **占位符检查**：无 TBD/TODO；所有代码块为可直接使用的实现。
 - **类型一致性**：`runSuite(names, {runner})` 在 tester.ts 与 index.ts 一致；`CheckResult.status` 三态在 report.ts 定义、各处一致；`handle.result()` 返回 `{exitCode, stdout, stderr}` 与 exec-wire 的 `WorkspaceRuntimeResult` 一致（`exitCode` 而非 `code`）；`workspace.git` 的 `status()/log()/diff()` 与 GitClient 接口一致（Task6 代码已核对 GitClient 实际签名）。
 - **已知风险**：worker-shell 本地 LOADER 可用性（Task4 验证）、container 镜像构建（Task9/11）、`container: () => self` 类型以实际包导出为准。
