@@ -6,6 +6,7 @@
   "compatibility_flags": ["nodejs_compat", "experimental"],
   "vars": { "ENABLE_CONTAINER": "0" },
   "worker_loaders": [{ "binding": "LOADER" }],
+  "ai": { "binding": "AI", "remote": true },
   "durable_objects": {
     "bindings": [{ "name": "Tester", "class_name": "Tester" }]
   },

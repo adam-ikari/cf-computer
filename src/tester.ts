@@ -15,11 +15,12 @@ import { execSuite } from "./suites/exec.js";
 import { toolsSuite } from "./suites/tools.js";
 import { gitSuite } from "./suites/git.js";
 import { runtimeSuite } from "./suites/runtime.js";
+import { thinkSuite } from "./suites/think.js";
 
 export { WorkspaceProxy, WorkspaceServiceProxy } from "@cloudflare/computer";
 
 // 套件注册表：后续任务逐个 push。
-export const suites: Suite[] = [coreFsSuite, execSuite, toolsSuite, gitSuite, runtimeSuite];
+export const suites: Suite[] = [coreFsSuite, execSuite, toolsSuite, gitSuite, runtimeSuite, thinkSuite];
 
 function workspaceRef(ctx: DurableObjectState) {
   return { binding: "Tester", id: ctx.id.toString() };
